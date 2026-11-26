@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from dnslib import QTYPE, RCODE, RR, DNSQuestion, DNSRecord
 
-from .cache import DEFAULT_NEGATIVE_TTL
+from .cache import DEFAULT_NEGATIVE_TTL, SoaRecord
 from .models import normalize_name
 
 # 单次 UDP 查询超时（秒）。上游的"答复延迟"是 sleep 之后才回包，
@@ -24,6 +24,7 @@ class DnsReply:
     addresses: tuple[str, ...]
     ttl: int                         # 按 DNS 规则计算出的可缓存 TTL
     raw_ttls: tuple[int, ...]        # 报文里实际带的 TTL，便于页面展示
+    soa: SoaRecord | None = None     # 否定应答的 SOA，UDP 回包原样带回
 
 
 def build_query(name: str) -> DNSRecord:
@@ -60,6 +61,21 @@ def _positive_ttl(records: list[RR]) -> int:
     return min(int(rr.ttl) for rr in records) if records else DEFAULT_NEGATIVE_TTL
 
 
+def _soa_record(reply: DNSRecord) -> SoaRecord | None:
+    """把应答权威区里的 SOA 转成可缓存/可重建的形式。"""
+    for rr in reply.auth:
+        if rr.rtype != QTYPE.SOA:
+            continue
+        data = rr.rdata
+        return SoaRecord(
+            zone=str(rr.rname).rstrip("."),
+            mname=str(data.mname).rstrip("."),
+            rname=str(data.rname).rstrip("."),
+            times=tuple(int(t) for t in data.times),
+        )
+    return None
+
+
 def _negative_ttl(reply: DNSRecord) -> int:
     # RFC 2308：NXDOMAIN/NODATA 的 TTL 取权威区 SOA 的 MINIMUM 字段，
     # 且不得超过 SOA 记录自身的 TTL
@@ -83,14 +99,18 @@ def query_a(
     raw_ttls = tuple(int(rr.ttl) for rr in answers)
 
     if rcode == "NXDOMAIN":
-        return DnsReply("NXDOMAIN", (), _negative_ttl(reply), raw_ttls)
+        return DnsReply(
+            "NXDOMAIN", (), _negative_ttl(reply), raw_ttls, _soa_record(reply)
+        )
 
     if rcode != "NOERROR":
         raise DnsQueryError(f"上游返回错误码 {rcode}")
 
     if not answers:
         # NOERROR 但没有 A 记录 = NODATA，同样按 RFC 2308 做否定缓存
-        return DnsReply("NODATA", (), _negative_ttl(reply), raw_ttls)
+        return DnsReply(
+            "NODATA", (), _negative_ttl(reply), raw_ttls, _soa_record(reply)
+        )
 
     addresses = tuple(str(rr.rdata) for rr in answers)
     return DnsReply("OK", addresses, _positive_ttl(answers), raw_ttls)

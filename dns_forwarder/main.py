@@ -1,8 +1,10 @@
-"""FastAPI 入口：页面 + 规则/上游/缓存/解析 API。"""
+"""FastAPI 入口：页面 + 规则/上游/缓存/解析 API + UDP 监听口。"""
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
@@ -14,9 +16,17 @@ from .cache import DnsCache
 from .models import name_matches_suffix, normalize_name, normalize_suffix
 from .resolver import Resolver
 from .rules import RuleStore
+from .udp_server import (
+    MIN_UDP_SIZE,
+    SERVER_UDP_SIZE,
+    UdpDnsServer,
+    UdpQueryTimeout,
+    udp_trial,
+)
 from .upstream import Upstream, UpstreamRegistry
 
 STATIC_DIR = Path(__file__).parent / "static"
+log = logging.getLogger("dns_forwarder")
 
 
 class RuleBody(BaseModel):
@@ -57,6 +67,10 @@ def create_app(
     upstreams: UpstreamRegistry | None = None,
     rules: RuleStore | None = None,
     cache: DnsCache | None = None,
+    udp_host: str | None = None,
+    udp_port: int | None = None,
+    udp_enabled: bool | None = None,
+    udp_trial_target: tuple[str, int] | None = None,
 ) -> FastAPI:
     if upstreams is None:
         upstreams = UpstreamRegistry(_build_upstreams())
@@ -67,11 +81,43 @@ def create_app(
         cache = DnsCache()
     resolver = Resolver(rules, cache, upstreams)
 
-    app = FastAPI(title="内网 DNS 转发演示", version="1.0.0")
+    if udp_host is None:
+        udp_host = os.getenv("UDP_LISTEN_HOST", "0.0.0.0")
+    if udp_port is None:
+        udp_port = int(os.getenv("UDP_LISTEN_PORT", "5300"))
+    if udp_enabled is None:
+        udp_enabled = os.getenv("UDP_LISTEN_ENABLED", "1").lower() not in (
+            "0", "false", "no", "off",
+        )
+    udp_server = UdpDnsServer(resolver, udp_host, udp_port)
+    udp_state = {"listening": False}
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if udp_enabled:
+            try:
+                await udp_server.start()
+                udp_state["listening"] = True
+                log.info("UDP 监听口已启动: %s", udp_server.address)
+            except OSError as exc:
+                # 端口被占用不该拖垮整个 Web 服务，但要在日志里说清楚
+                log.error("UDP 监听口启动失败 (%s:%s): %s", udp_host, udp_port, exc)
+        yield
+        await udp_server.stop()
+        udp_state["listening"] = False
+        resolver.shutdown()
+
+    app = FastAPI(title="内网 DNS 转发演示", version="1.1.0", lifespan=lifespan)
     app.state.rules = rules
     app.state.cache = cache
     app.state.upstreams = upstreams
     app.state.resolver = resolver
+    app.state.udp_server = udp_server
+
+    def _trial_target() -> tuple[str, int]:
+        if udp_trial_target is not None:
+            return udp_trial_target
+        return udp_server.test_target
 
     # ---------------- 页面 ----------------
     @app.get("/")
@@ -209,6 +255,41 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return await resolver.resolve(name)
+
+    # ---------------- UDP 监听口 ----------------
+    @app.get("/api/udp/info")
+    def udp_info() -> dict:
+        host, port = _trial_target()
+        return {
+            "enabled": udp_enabled,
+            "listening": udp_state["listening"],
+            "listen_address": udp_server.address,
+            "trial_target": f"{host}:{port}",
+            "min_udp_size": MIN_UDP_SIZE,
+            "server_udp_size": SERVER_UDP_SIZE,
+        }
+
+    @app.get("/api/udp/test")
+    async def udp_test(
+        name: str = Query(..., description="要查询的域名"),
+        edns_size: int | None = Query(
+            None, ge=0, le=65535, description="EDNS0 接收大小；留空表示不带 EDNS0"
+        ),
+    ) -> dict:
+        try:
+            normalize_name(name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not udp_enabled or not udp_state["listening"]:
+            raise HTTPException(503, "UDP 监听口未启用或未成功启动")
+        # 0 等同于“声明 0 字节”，按协议规则会归到 512 上限
+        host, port = _trial_target()
+        try:
+            return await udp_trial(host, port, name, edns_size)
+        except UdpQueryTimeout as exc:
+            raise HTTPException(504, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(502, f"UDP 监听口不可达: {exc}") from exc
 
     return app
 

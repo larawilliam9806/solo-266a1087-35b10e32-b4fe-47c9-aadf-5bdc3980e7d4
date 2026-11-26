@@ -10,6 +10,7 @@ services:
       INITIAL_DELAY: "0"
       A_TTL: "60"
       SOA_MINIMUM: "30"
+      BIG_ANSWER_COUNT: "30"
     ports:
       - "5301:53/udp"
       - "8301:8080"
@@ -30,6 +31,7 @@ services:
       INITIAL_DELAY: "0"
       A_TTL: "60"
       SOA_MINIMUM: "30"
+      BIG_ANSWER_COUNT: "30"
     ports:
       - "5302:53/udp"
       - "8302:8080"
@@ -52,8 +54,13 @@ services:
       UPSTREAM2_DNS_PORT: "53"
       UPSTREAM2_CONTROL_PORT: "8080"
       DEFAULT_UPSTREAM_ID: upstream-a
+      # UDP 监听口（对外 5353/udp，容器内 5300）
+      UDP_LISTEN_ENABLED: "1"
+      UDP_LISTEN_HOST: "0.0.0.0"
+      UDP_LISTEN_PORT: "5300"
     ports:
       - "8000:8000"
+      - "5353:5300/udp"
     depends_on:
       upstream-a:
         condition: service_healthy

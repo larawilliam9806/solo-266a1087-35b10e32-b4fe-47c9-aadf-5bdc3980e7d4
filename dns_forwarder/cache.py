@@ -17,6 +17,24 @@ from dataclasses import dataclass, field
 DEFAULT_NEGATIVE_TTL = 30
 
 
+@dataclass(frozen=True)
+class SoaRecord:
+    """否定应答里权威 SOA 的可重建信息（UDP 回包要原样带回）。"""
+
+    zone: str                                  # SOA 记录 owner
+    mname: str
+    rname: str
+    times: tuple[int, int, int, int, int]      # serial refresh retry expire minimum
+
+    def to_dict(self) -> dict:
+        return {
+            "zone": self.zone,
+            "mname": self.mname,
+            "rname": self.rname,
+            "times": list(self.times),
+        }
+
+
 @dataclass
 class CacheEntry:
     key: str                      # 归一化域名
@@ -26,6 +44,7 @@ class CacheEntry:
     upstream_id: str
     suffix: str                   # 命中的规则后缀
     expire_at: float              # monotonic 过期时刻
+    soa: SoaRecord | None = None  # 否定应答的 SOA，正应答为 None
     created_at: float = field(default_factory=time.monotonic)
 
     def is_expired(self, now: float | None = None) -> bool:
@@ -44,6 +63,7 @@ class CacheEntry:
             "remaining_ttl": self.remaining_ttl(now),
             "upstream_id": self.upstream_id,
             "suffix": self.suffix,
+            "soa": self.soa.to_dict() if self.soa else None,
         }
 
 

@@ -105,6 +105,26 @@
     <div id="result"><p class="muted">输入域名开始查询。查询等待期间仍可修改规则或查询其他域名。</p></div>
   </section>
 
+  <!-- UDP 监听口试查 -->
+  <section class="panel full">
+    <h2>UDP 监听口试查 <span class="muted" style="font-weight:400" id="udp-hint"></span></h2>
+    <div class="row">
+      <input id="udp-name" placeholder="域名，如 big.mock.internal"
+             style="flex:1;min-width:260px" />
+      <label class="muted" for="udp-edns" style="font-size:13px">EDNS0 接收大小</label>
+      <input id="udp-edns" type="number" min="0" max="65535" placeholder="留空=不带 EDNS0"
+             style="width:180px" />
+      <button id="btn-udp-query">经 UDP 试查</button>
+      <span id="udp-state" class="muted"></span>
+    </div>
+    <p class="muted" style="font-size:12px;margin:8px 0 0">
+      真实发送一个 UDP 查询给监听口：只接受「单个问题 + IN A」。应答大小上限为所填 EDNS0 值，
+      未填或小于 512 时按 512 字节；整组 A 装不下则置 TC 并省去该组。
+      试查域名可用 <span class="mono">big.mock.internal</span>（完整应答 &gt;512 字节）。
+    </p>
+    <div id="udp-result"><p class="muted">填写域名后点击「经 UDP 试查」。</p></div>
+  </section>
+
   <!-- 缓存 -->
   <section class="panel full">
     <h2>
@@ -115,6 +135,9 @@
       <thead><tr><th>域名</th><th>状态</th><th>地址</th><th>上游</th><th>命中后缀</th><th>TTL</th><th>剩余</th></tr></thead>
       <tbody id="cache-tbody"></tbody>
     </table>
+    <p class="muted" style="font-size:12px;margin:8px 0 0">
+      网页试查与 UDP 监听口共用同一份缓存：任一入口回源写入后，另一入口都能直接命中。
+    </p>
   </section>
 </main>
 
@@ -268,6 +291,84 @@ function renderResult(r) {
   $("result").innerHTML = `<div class="result-box">${statusTag}${body}</div>`;
 }
 
+// ---------- UDP 监听口试查 ----------
+let udpToken = 0;
+async function loadUdpInfo() {
+  try {
+    const info = await api("/api/udp/info");
+    $("udp-hint").textContent = !info.enabled
+      ? "UDP 监听口未启用"
+      : info.listening
+        ? `监听 ${info.listen_address} · 本页经 ${info.trial_target} 试查`
+        : "UDP 监听口未成功启动（端口被占用？）";
+  } catch (e) { $("udp-hint").textContent = "UDP 监听口状态未知"; }
+}
+
+async function doUdpQuery() {
+  const name = $("udp-name").value.trim();
+  if (!name) return;
+  const raw = $("udp-edns").value.trim();
+  const edns = raw === "" ? null : parseInt(raw, 10);
+  if (edns !== null && (isNaN(edns) || edns < 0 || edns > 65535)) {
+    flash("flash-up", "EDNS0 接收大小需为 0–65535 的整数", false);
+    return;
+  }
+  const token = ++udpToken;
+  const btn = $("btn-udp-query");
+  btn.disabled = true;
+  $("udp-state").innerHTML = '<span class="spinner"></span> 等待监听口回包';
+  try {
+    const qs = `name=${encodeURIComponent(name)}` +
+      (edns === null ? "" : `&edns_size=${edns}`);
+    const r = await api(`/api/udp/test?${qs}`);
+    if (token !== udpToken) return;
+    renderUdpResult(r);
+    loadCache();
+  } catch (e) {
+    if (token === udpToken)
+      $("udp-result").innerHTML =
+        `<div class="result-box"><span class="tag nx">ERROR</span> ${e.message}</div>`;
+  } finally {
+    if (token === udpToken) { btn.disabled = false; $("udp-state").textContent = ""; }
+  }
+}
+
+function renderUdpResult(r) {
+  const rcodeTag = r.rcode === "NOERROR"
+    ? '<span class="tag ok">NOERROR</span>'
+    : r.rcode === "NXDOMAIN"
+      ? '<span class="tag nx">NXDOMAIN</span>'
+      : `<span class="tag nx">${r.rcode}</span>`;
+  const tcTag = r.tc
+    ? '<span class="tag warn">TC=1 已截断</span>'
+    : '<span class="tag muted" style="background:rgba(138,160,182,.15)">TC=0</span>';
+  const idOk = r.request_id === r.response_id;
+  const soa = r.soa
+    ? `<div class="k">SOA</div><div class="mono">${r.soa.zone} · TTL ${r.soa.ttl}s
+         <span class="muted">(minimum ${r.soa.minimum})</span></div>`
+    : "";
+  const addrs = r.addresses.length
+    ? r.addresses.map(a => `<span class="addr">${a}</span>`).join(" ")
+    : '<span class="muted">—</span>';
+  const ttls = r.ttls.length ? r.ttls.join(", ") : "—";
+  const ednsDesc = r.edns_size === null
+    ? "未声明（按 512）"
+    : `声明 ${r.edns_size}（有效上限 ${r.effective_limit}）`;
+  $("udp-result").innerHTML = `<div class="result-box">${rcodeTag} ${tcTag}
+    <div class="kv" style="margin-top:10px">
+      <div class="k">域名</div><div class="mono">${r.name}
+        <span class="muted">(问题: ${r.question.name || "—"} ${r.question.qtype || ""} ${r.question.qclass || ""})</span></div>
+      <div class="k">ID</div><div class="mono">请求 ${r.request_id} / 应答 ${r.response_id}
+        ${idOk ? '<span class="tag ok">一致</span>' : '<span class="tag nx">不一致</span>'}</div>
+      <div class="k">地址</div><div>${addrs}</div>
+      <div class="k">TTL</div><div class="mono">${ttls}</div>
+      ${soa}
+      <div class="k">EDNS0</div><div class="mono">${ednsDesc}${r.edns0 ? " · 回包含 OPT" : ""}</div>
+      <div class="k">报文</div><div class="mono">${r.response_bytes} 字节 · ${r.elapsed_ms} ms</div>
+    </div>
+  </div>`;
+}
+
 // ---------- 缓存 ----------
 async function loadCache() {
   const data = await api("/api/cache");
@@ -293,13 +394,16 @@ async function loadCache() {
 // ---------- 初始化 ----------
 $("btn-save-rule").onclick = saveRule;
 $("btn-query").onclick = doQuery;
+$("btn-udp-query").onclick = doUdpQuery;
 $("query-name").addEventListener("keydown", e => { if (e.key === "Enter") doQuery(); });
+$("udp-name").addEventListener("keydown", e => { if (e.key === "Enter") doUdpQuery(); });
+$("udp-edns").addEventListener("keydown", e => { if (e.key === "Enter") doUdpQuery(); });
 $("new-suffix").addEventListener("keydown", e => { if (e.key === "Enter") saveRule(); });
 $("btn-clear-cache").onclick = async () => {
   await api("/api/cache", {method: "DELETE"});
   loadCache();
 };
-loadUpstreams(); loadRules(); loadCache();
+loadUpstreams(); loadRules(); loadCache(); loadUdpInfo();
 setInterval(loadCache, 3000);
 setInterval(loadUpstreams, 5000);
 </script>

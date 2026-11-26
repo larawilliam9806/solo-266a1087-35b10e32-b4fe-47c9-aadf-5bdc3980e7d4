@@ -3,6 +3,10 @@
 行为（仅支持 A 记录查询，演示用）：
 - 域名以 "nx." 开头（例如 nx.example.test）：返回 NXDOMAIN，
   权威区带 SOA，SOA 的 minimum 字段作为否定缓存 TTL；
+- 域名以 "big." 开头（例如 big.mock.internal）：返回一组 A 记录，
+  完整应答明显超过 512 字节（每条约 24 字节，默认 30 条 ≈ 700 字节），
+  用来验证 UDP 监听口的 TC 截断：不声明 EDNS0（或声明 <512）的客户端
+  会收到 TC=1 且省去整组 A，声明大尺寸的客户端能拿到完整结果；
 - 其他域名：返回 NOERROR + 1 条 A 记录，地址由上游标识和域名派生，
   便于在页面上区分是哪一个上游答的。
 
@@ -31,6 +35,9 @@ A_TTL = int(os.getenv("A_TTL", "60"))
 SOA_TTL = int(os.getenv("SOA_TTL", "30"))
 SOA_MINIMUM = int(os.getenv("SOA_MINIMUM", "30"))
 BIND_ADDR = os.getenv("BIND_ADDR", "0.0.0.0")
+
+# "big." 前缀的试查域名返回这么多条 A 记录，让完整应答超过 512 字节
+BIG_ANSWER_COUNT = int(os.getenv("BIG_ANSWER_COUNT", "30"))
 
 # 不同上游派生不同网段，页面上一眼能看出是谁答的
 IP_BASE = int(os.getenv("IP_BASE", "10"))
@@ -79,6 +86,22 @@ class MockResolver(BaseResolver):
             # NXDOMAIN：权威应答 + SOA，TTL 走 minimum
             reply.header.rcode = RCODE.NXDOMAIN
             reply.add_auth(soa_rr)
+            return reply
+
+        if qtype == "A" and qname.startswith("big."):
+            # 故意让完整应答超过 512 字节：验证 UDP 监听口的 TC 截断
+            digest = hashlib.sha1(qname.encode()).digest()
+            for i in range(BIG_ANSWER_COUNT):
+                reply.add_answer(
+                    RR(
+                        qname,
+                        QTYPE.A,
+                        ttl=A_TTL,
+                        rdata=A(
+                            f"{IP_BASE}.{digest[0]}.{digest[1]}.{(digest[2] + i) % 256}"
+                        ),
+                    )
+                )
             return reply
 
         if qtype == "A":
@@ -144,7 +167,8 @@ def main() -> None:
     dns_server.start_thread()
     print(
         f"[{UPSTREAM_ID}] mock DNS on udp://{BIND_ADDR}:{DNS_PORT}, "
-        f"control on http://{BIND_ADDR}:{CONTROL_PORT}",
+        f"control on http://{BIND_ADDR}:{CONTROL_PORT} "
+        f"(big.* 返回 {BIG_ANSWER_COUNT} 条 A，完整应答 >512B)",
         flush=True,
     )
 

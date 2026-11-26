@@ -89,6 +89,7 @@ class Resolver:
                 upstream_id=upstream.id,
                 suffix=rule.suffix,
                 expire_at=now + max(1, reply.ttl),
+                soa=reply.soa,
                 created_at=now,
             )
             self.cache.put(entry)

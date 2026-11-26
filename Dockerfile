@@ -13,6 +13,8 @@ COPY mock_upstream ./mock_upstream
 
 # Web 页面服务
 EXPOSE 8000
+# UDP DNS 监听口（compose 中映射到宿主 5353/udp）
+EXPOSE 5300/udp
 # mock 上游的 DNS/控制口（compose 中按服务暴露）
 EXPOSE 53/udp 8080
 

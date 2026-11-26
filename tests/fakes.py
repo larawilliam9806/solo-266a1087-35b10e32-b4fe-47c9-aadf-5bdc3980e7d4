@@ -15,6 +15,10 @@ class FakeUpstream:
     ip_base: int
     soa_minimum: int = 30
     delay: float = 0.0
+    # "big." 开头的域名返回这么多条 A 记录（用于构造 >512B 的应答）
+    big_answer_count: int = 30
+    # 为 True 时对所有查询都不回包，用于模拟上游超时
+    blackhole: bool = False
 
     def __post_init__(self):
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -47,6 +51,8 @@ class FakeUpstream:
                 self.queries.append(qname)
                 call_no = len(self.queries)
             reply = req.reply()
+            if self.blackhole:
+                continue
             if call_no in self.nx_on_calls:
                 reply.header.rcode = RCODE.NXDOMAIN
                 reply.add_auth(
@@ -61,6 +67,16 @@ class FakeUpstream:
                         ),
                     )
                 )
+            elif qname.startswith("big."):
+                for i in range(self.big_answer_count):
+                    reply.add_answer(
+                        RR(
+                            qname,
+                            QTYPE.A,
+                            ttl=60,
+                            rdata=A(f"{self.ip_base}.0.1.{i % 256}"),
+                        )
+                    )
             else:
                 reply.add_answer(
                     RR(qname, QTYPE.A, ttl=60, rdata=A(f"{self.ip_base}.0.0.{call_no}"))
